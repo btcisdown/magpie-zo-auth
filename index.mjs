@@ -1,20 +1,176 @@
 const PROVIDER = "zo"
-const PROVIDER_NAME = "Zo"
+const PROVIDER_NAME = "Zo Computer"
 const API = "https://api.zo.computer"
-const MODELS_URL = `${API}/models/available`
-const ASK_URL = `${API}/zo/ask`
+const AUTH = "https://auth.zo.computer"
+const DEVICE_URL = `${AUTH}/zo-system-api/oauth/device_authorization`
+const TOKEN_URL = `${AUTH}/zo-system-api/oauth/token`
+const SESSION_URL = `${API}/zo-system-api/v1/session`
+const INVOKE_URL = `${API}/zo-system-api/v1/invoke`
+const RESOURCE = `${API}/zo-system-api`
+const CLIENT_ID = "magpie-zo-auth"
 const NPM = "@ai-sdk/openai-compatible"
-const VERSION = "0.1.0"
-const MAX_KEY = 4096
+const VERSION = "0.2.0"
 const MAX_BODY = 2 * 1024 * 1024
 const MAX_INPUT = 1_048_576
 
-function keyOf(value) {
-  const key = String(value ?? "").trim().replace(/^Bearer\s+/i, "")
-  if (!key || key.length > MAX_KEY || /[\r\n\s]/.test(key) || !key.startsWith("zo_sk_")) {
-    throw new Error("Zo API keys must start with zo_sk_")
+function text(value, name, max = 4096) {
+  const output = String(value ?? "").trim()
+  if (!output || output.length > max || /[\r\n]/.test(output)) throw new Error(`Zo returned an invalid ${name}`)
+  return output
+}
+
+function expiry(seconds) {
+  const value = Number(seconds)
+  if (!Number.isFinite(value) || value < 30 || value > 86_400) throw new Error("Zo returned an invalid token expiry")
+  return Date.now() + value * 1000
+}
+
+async function readBody(response, stage) {
+  const body = await response.text()
+  if (body.length > MAX_BODY) throw new Error(`Zo ${stage} response was too large`)
+  return body
+}
+
+async function jsonBody(response, stage) {
+  const body = await readBody(response, stage)
+  try { return body ? JSON.parse(body) : {} } catch { throw new Error(`Zo ${stage} returned invalid JSON`) }
+}
+
+async function formPost(url, fields, signal, stage) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(fields),
+    signal,
+  })
+  const data = await jsonBody(response, stage)
+  if (!response.ok) {
+    const error = data?.error_description ?? data?.error?.message ?? data?.error ?? `HTTP ${response.status}`
+    throw new Error(`Zo ${stage} failed: ${String(error).slice(0, 500)}`)
   }
-  return key
+  return data
+}
+
+async function jsonPost(url, auth, payload, signal, stage) {
+  const headers = {
+    accept: "application/json",
+    authorization: `Bearer ${text(auth.access, "access token", 32768)}`,
+    "content-type": "application/json",
+    "x-magpie-client": `magpie-zo-auth/${VERSION}`,
+    "zo-workspace-id": text(auth.workspaceId, "workspace id", 200),
+  }
+  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(payload), signal })
+  const data = await jsonBody(response, stage)
+  if (!response.ok) {
+    const message = data?.error?.message ?? data?.error ?? `HTTP ${response.status}`
+    const error = new Error(`Zo ${stage} failed: ${String(message).slice(0, 500)}`)
+    error.status = response.status
+    throw error
+  }
+  if (data?.error) throw new Error(`Zo ${stage} failed: ${String(data.error.message ?? data.error).slice(0, 500)}`)
+  return data?.result ?? data
+}
+
+async function session(access, signal) {
+  const response = await fetch(SESSION_URL, {
+    headers: { accept: "application/json", authorization: `Bearer ${text(access, "access token", 32768)}` },
+    signal,
+  })
+  const data = await jsonBody(response, "session discovery")
+  if (!response.ok) throw new Error(`Zo session discovery failed: ${String(data?.error?.message ?? data?.error ?? `HTTP ${response.status}`).slice(0, 500)}`)
+  return data
+}
+
+function jwtClaims(value) {
+  try {
+    const part = String(value).split(".")[1]
+    if (!part) return {}
+    const normalized = part.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - part.length % 4) % 4)
+    return JSON.parse(atob(normalized))
+  } catch { return {} }
+}
+
+function sessionAccount(tokens, view) {
+  const workspace = view?.workspaces?.[0]
+  if (!workspace?.workspace_id) throw new Error("Zo sign-in returned no accessible workspace")
+  const claims = jwtClaims(tokens.id_token)
+  const subject = String(claims.sub ?? view?.approving_subject?.id ?? workspace.subject?.id ?? "zo")
+  return {
+    access: text(tokens.access_token, "access token", 32768),
+    refresh: text(tokens.refresh_token, "refresh token", 32768),
+    expires: expiry(tokens.expires_in),
+    accountId: `${subject}:${workspace.workspace_id}`.slice(0, 320),
+    workspaceId: text(workspace.workspace_id, "workspace id", 200),
+    workspaceName: String(workspace.name ?? workspace.workspace_id).slice(0, 200),
+    email: typeof claims.email === "string" ? claims.email.slice(0, 320) : undefined,
+    name: typeof claims.name === "string" ? claims.name.slice(0, 160) : undefined,
+  }
+}
+
+function accountFrom(tokens, view) { return { type: "success", ...sessionAccount(tokens, view) } }
+
+async function startDevice(signal) {
+  const data = await formPost(DEVICE_URL, {
+    client_id: CLIENT_ID,
+    resource: RESOURCE,
+    scope: "openid profile email offline_access",
+  }, signal, "device authorization")
+  return {
+    deviceCode: text(data.device_code, "device code", 4096),
+    userCode: text(data.user_code, "user code", 64),
+    url: text(data.verification_uri_complete ?? data.verification_uri, "verification URL", 2048),
+    expiresIn: Number(data.expires_in),
+    interval: Math.max(2, Number(data.interval ?? 2)),
+  }
+}
+
+function delay(seconds, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error("Zo sign-in was cancelled"))
+    const timer = setTimeout(resolve, seconds * 1000)
+    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("Zo sign-in was cancelled")) }, { once: true })
+  })
+}
+
+async function pollDevice(flow, signal) {
+  const deadline = Date.now() + Math.max(60, flow.expiresIn) * 1000
+  let interval = flow.interval
+  while (Date.now() < deadline) {
+    await delay(interval, signal)
+    const response = await fetch(TOKEN_URL, {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        client_id: CLIENT_ID,
+        device_code: flow.deviceCode,
+        resource: RESOURCE,
+      }),
+      signal,
+    })
+    const data = await jsonBody(response, "device token exchange")
+    if (response.ok) return accountFrom(data, await session(data.access_token, signal))
+    const error = String(data?.error ?? "")
+    if (error === "authorization_pending") continue
+    if (error === "slow_down") { interval += 5; continue }
+    if (error === "access_denied") throw new Error("Zo sign-in was denied")
+    if (error === "expired_token") throw new Error("Zo sign-in code expired")
+    throw new Error(`Zo device sign-in failed: ${String(data?.error_description ?? error).slice(0, 500)}`)
+  }
+  throw new Error("Zo sign-in code expired")
+}
+
+async function refresh(auth, signal) {
+  const tokens = await formPost(TOKEN_URL, {
+    grant_type: "refresh_token",
+    client_id: CLIENT_ID,
+    refresh_token: text(auth.refresh, "refresh token", 32768),
+    resource: RESOURCE,
+    scope: "openid profile email offline_access",
+  }, signal, "token refresh")
+  const view = await session(tokens.access_token, signal)
+  const result = sessionAccount(tokens, view)
+  return { ...result, workspaceId: auth.workspaceId ?? result.workspaceId, workspaceName: auth.workspaceName ?? result.workspaceName }
 }
 
 function modelOf(value) {
@@ -23,23 +179,7 @@ function modelOf(value) {
   return model
 }
 
-async function readText(response, stage) {
-  const text = await response.text()
-  if (text.length > MAX_BODY) throw new Error(`${stage} response was too large`)
-  return text
-}
-
-async function jsonFetch(url, key, init = {}, stage) {
-  const response = await fetch(url, {
-    ...init,
-    headers: { accept: "application/json", authorization: `Bearer ${key}`, ...init.headers },
-  })
-  const text = await readText(response, stage)
-  if (!response.ok) throw new Error(`Zo ${stage} returned HTTP ${response.status}`)
-  try { return JSON.parse(text) } catch { throw new Error(`Zo ${stage} returned invalid JSON`) }
-}
-
-function textContent(content) {
+function contentText(content) {
   if (typeof content === "string") return content
   if (!Array.isArray(content)) throw new Error("Text message content is required")
   return content.map((part) => {
@@ -48,91 +188,56 @@ function textContent(content) {
   }).join("\n")
 }
 
-function transcript(messages) {
+function zoMessages(messages) {
   if (!Array.isArray(messages) || messages.length < 1 || messages.length > 256) throw new Error("messages must be a non-empty array")
   let length = 0
-  const parts = []
+  let instructions = ""
+  const result = []
   for (const message of messages) {
     const role = message?.role
-    if (!["system", "user", "assistant", "tool"].includes(role)) throw new Error("Unsupported message role")
-    let text
-    if (message.tool_calls) text = `[Previous tool calls were not executed by Zo.]\n${JSON.stringify(message.tool_calls)}`
-    else if (role === "tool") text = `[Previous tool result; Zo cannot execute native tools through this adapter.]\n${String(message.content ?? "")}`
-    else text = textContent(message.content)
-    length += text.length
+    let value
+    if (message?.tool_calls) value = `[Previous tool calls were not executed by Zo.]\n${JSON.stringify(message.tool_calls)}`
+    else if (role === "tool") value = `[Previous tool result; Zo cannot execute native tools through this adapter.]\n${String(message.content ?? "")}`
+    else value = contentText(message?.content)
+    length += value.length
     if (length > MAX_INPUT) throw new Error("Conversation text exceeds 1 MiB")
-    parts.push(`${role.toUpperCase()}:\n${text}`)
+    if (role === "system") instructions = instructions ? `${instructions}\n\n${value}` : value
+    else if (role === "user" || role === "assistant") result.push({ role, content: [{ type: "text", text: value }] })
+    else if (role === "tool") result.push({ role: "assistant", content: [{ type: "text", text: value }] })
+    else throw new Error("Unsupported message role")
   }
-  return parts.join("\n\n")
+  if (!result.length || result[result.length - 1].role !== "user") throw new Error("Zo requires the conversation to end with a user message")
+  return { instructions, messages: result }
 }
 
-function inputOf(body) {
-  const messages = Array.isArray(body?.messages) ? body.messages : []
-  if (messages.length === 1 && messages[0]?.role === "user" && typeof messages[0]?.content === "string") return messages[0].content
-  return transcript(messages)
+function generateInput(body, auth) {
+  const converted = zoMessages(Array.isArray(body?.messages) ? body.messages : [])
+  const input = {
+    workspace_id: text(auth.workspaceId, "workspace id", 200),
+    model: modelOf(body?.model),
+  }
+  if (converted.messages.length === 1 && !converted.instructions) input.prompt = converted.messages[0].content[0].text
+  else input.messages = converted.messages
+  if (converted.instructions) input.instructions = converted.instructions
+  if (Number.isInteger(body?.max_tokens) && body.max_tokens > 0) input.max_output_tokens = body.max_tokens
+  if (typeof body?.temperature === "number") input.temperature = body.temperature
+  if (typeof body?.top_p === "number") input.top_p = body.top_p
+  if (typeof body?.reasoning_effort === "string") input.reasoning = body.reasoning_effort
+  return input
 }
 
-function askBody(body) {
-  const model = modelOf(body?.model)
-  const input = inputOf(body)
-  return {
-    input,
-    model_name: model,
-    memory_mode: "off",
-    stream: body?.stream !== false,
-  }
+function invokePayload(result) { return result?.result ?? result }
+
+async function invoke(auth, action, input, signal, options = {}) {
+  return invokePayload(await jsonPost(INVOKE_URL, auth, { action, input, options: { version: 1, ...options } }, signal, action))
 }
 
-function parseSseBlock(block) {
-  let event = "message"
-  const data = []
-  for (const line of block.split(/\r?\n/)) {
-    if (line.startsWith("event:")) event = line.slice(6).trim()
-    else if (line.startsWith("data:")) data.push(line.slice(5).trimStart())
-  }
-  if (!data.length) return null
-  const raw = data.join("\n")
-  try { return { event, data: JSON.parse(raw) } } catch { return { event, data: raw } }
-}
-
-async function* sseEvents(body) {
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ""
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let split
-    while ((split = buffer.search(/\r?\n\r?\n/)) !== -1) {
-      const block = buffer.slice(0, split)
-      buffer = buffer.slice(split + (buffer[split] === "\r" ? 4 : 2))
-      const event = parseSseBlock(block)
-      if (event) yield event
-    }
-  }
-  buffer += decoder.decode()
-  if (buffer.trim()) {
-    const event = parseSseBlock(buffer)
-    if (event) yield event
-  }
-}
-
-function eventName(event) { return String(event?.event ?? "").toLowerCase() }
-function eventText(event) {
-  const name = eventName(event)
-  if (!name.includes("frontendmodelresponse") && !["message", "content", "text"].includes(name)) return ""
-  const data = event?.data
-  if (typeof data === "string") return data
-  if (typeof data?.content === "string") return data.content
-  if (typeof data?.text === "string") return data.text
-  if (typeof data?.output === "string") return data.output
-  return ""
-}
-function eventDone(event) { return ["end", "done", "complete", "completed"].includes(eventName(event)) }
-function eventError(event) {
-  const name = eventName(event)
-  return name === "error" || name === "failed" || (event?.data && typeof event.data === "object" && typeof event.data.error === "string")
+function mapUsage(usage) {
+  if (!usage || typeof usage !== "object") return undefined
+  const input = Number(usage.input_tokens)
+  const output = Number(usage.output_tokens)
+  const total = input + output
+  return Number.isFinite(total) ? { prompt_tokens: input, completion_tokens: output, total_tokens: total } : undefined
 }
 
 function jsonError(message, status = 502, headers = {}) {
@@ -145,95 +250,49 @@ function chunk(id, created, model, delta, finishReason = null) {
 
 async function zoFetch(getAuth, _input, init) {
   const auth = await getAuth()
-  if (!auth || auth.type !== "api") return jsonError("Zo API sign-in required", 401, { "x-magpie-sign-in": "expired" })
+  if (!auth || auth.type !== "oauth") return jsonError("Zo sign-in required", 401, { "x-magpie-sign-in": "expired" })
   let body
-  try {
-    const raw = typeof init?.body === "string" ? init.body : new TextDecoder().decode(init?.body)
-    body = JSON.parse(raw)
-  } catch { return jsonError("Zo plugin received invalid JSON", 400) }
-
-  let request
-  try { request = askBody(body) } catch (error) { return jsonError(error instanceof Error ? error.message : "Invalid Zo request", 400) }
-
-  const headers = new Headers(init?.headers)
-  headers.set("accept", request.stream ? "text/event-stream" : "application/json")
-  headers.set("content-type", "application/json")
-  headers.set("authorization", `Bearer ${keyOf(auth.key)}`)
-  headers.set("x-magpie-client", `magpie-zo-auth/${VERSION}`)
-  const upstream = await fetch(ASK_URL, { method: "POST", headers, body: JSON.stringify(request), signal: init?.signal })
-
-  if (upstream.status === 401) return jsonError("Zo rejected the API key", 401, { "x-magpie-sign-in": "expired" })
-  if (!upstream.ok) {
-    const text = await readText(upstream, "request")
-    return new Response(text || JSON.stringify({ error: { message: `Zo request returned HTTP ${upstream.status}` } }), { status: upstream.status, headers: { "content-type": "application/json" } })
+  try { body = JSON.parse(typeof init?.body === "string" ? init.body : new TextDecoder().decode(init?.body)) } catch { return jsonError("Zo plugin received invalid JSON", 400) }
+  let input
+  try { input = generateInput(body, auth) } catch (error) { return jsonError(error instanceof Error ? error.message : "Invalid Zo request", 400) }
+  let result
+  try { result = await invoke(auth, "zo.model.generate_text", input, init?.signal) } catch (error) {
+    if (error?.status === 401) return jsonError("Zo rejected the access token", 401, { "x-magpie-sign-in": "expired" })
+    return jsonError(error instanceof Error ? error.message : "Zo request failed", error?.status >= 400 ? error.status : 502)
   }
-  if (!upstream.body) return jsonError("Zo returned an empty response")
-
+  if (result?.status === "accepted") return jsonError("Zo returned a background run; direct chat requires a synchronous model response")
+  const answer = typeof result?.text === "string" ? result.text : typeof result?.output === "string" ? result.output : JSON.stringify(result?.output ?? "")
+  if (!answer) return jsonError("Zo returned an empty response")
   const id = `chatcmpl-${crypto.randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
-  const model = String(body.model ?? request.model_name)
-
-  if (!request.stream) {
-    const text = await readText(upstream, "request")
-    let result
-    try { result = JSON.parse(text) } catch { return jsonError("Zo returned invalid JSON") }
-    if (typeof result?.error === "string") return jsonError(result.error, 502)
-    const answer = typeof result?.output === "string" ? result.output : JSON.stringify(result?.output ?? "")
-    if (!answer) return jsonError("Zo returned an empty response")
-    return new Response(JSON.stringify({ id, object: "chat.completion", created, model, choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }] }), { status: 200, headers: { "content-type": "application/json" } })
+  const model = String(body.model ?? input.model)
+  const usage = mapUsage(result.usage)
+  if (body.stream === false) {
+    const response = { id, object: "chat.completion", created, model, choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }] }
+    if (usage) response.usage = usage
+    return new Response(JSON.stringify(response), { status: 200, headers: { "content-type": "application/json" } })
   }
-
-  const stream = new ReadableStream({
-    async start(controller) {
-      let answer = ""
-      let done = false
-      let started = false
-      try {
-        for await (const event of sseEvents(upstream.body)) {
-          if (eventError(event)) throw new Error(typeof event.data === "string" ? event.data : JSON.stringify(event.data))
-          const text = eventText(event)
-          if (text) {
-            answer += text
-            controller.enqueue(new TextEncoder().encode(chunk(id, created, model, started ? { content: text } : { role: "assistant", content: text })))
-            started = true
-          }
-          if (eventDone(event)) done = true
-        }
-        if (!done || !answer) throw new Error(`Zo returned an incomplete response (done=${done}, text=${answer.length})`)
-        controller.enqueue(new TextEncoder().encode(chunk(id, created, model, {}, "stop")))
-        controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"))
-        controller.close()
-      } catch (error) {
-        controller.error(error instanceof Error ? error : new Error("Zo stream failed"))
-      }
-    },
-  })
+  const stream = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(chunk(id, created, model, { role: "assistant", content: answer }))); controller.enqueue(new TextEncoder().encode(chunk(id, created, model, {}, "stop"))); controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n")); controller.close() } })
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" } })
 }
 
 function modelInfo(model) {
-  const id = String(model?.model_name ?? "")
-  if (!/^[a-z0-9][a-z0-9._:/-]{1,255}$/i.test(id)) return null
-  const label = String(model?.label ?? id)
-  const tier = model?.type === "free" ? " (Free)" : model?.type === "subscribers" ? " (Subscriber)" : ""
-  const context = Number(model?.context_window)
+  const id = String(model?.id ?? "")
+  if (!/^[a-z0-9][a-z0-9._:/-]{1,255}$/i.test(id) || !Array.isArray(model?.capabilities) || !model.capabilities.includes("text")) return null
+  const name = String(model.display_name ?? id)
+  const context = Number(model.context_window_tokens)
+  const output = Number(model.max_output_tokens)
+  const free = Array.isArray(model.prices) && model.prices.length > 0 && model.prices.every((price) => String(price?.usd) === "0")
   return [id, {
-    name: `${label}${tier}`,
-    limit: { context: Number.isInteger(context) && context > 0 ? context : 128_000, output: 64_000 },
-    reasoning: /reason|thinking|o[0-9]/i.test(`${id} ${label}`),
+    name: free ? `${name} (Free)` : name,
+    limit: { context: Number.isInteger(context) && context > 0 ? context : 128_000, output: Number.isInteger(output) && output > 0 ? output : 64_000 },
+    reasoning: Array.isArray(model.reasoning_levels) && model.reasoning_levels.length > 0,
     tool_call: false,
     modalities: { input: ["text"], output: ["text"] },
   }]
 }
 
-function modelMap(payload) {
-  const entries = Array.isArray(payload?.models) ? payload.models.map(modelInfo).filter(Boolean) : []
-  return Object.fromEntries(entries)
-}
-
-async function availableModels(key, signal) {
-  return jsonFetch(MODELS_URL, key, { signal }, "model discovery")
-}
+function modelMap(payload) { return Object.fromEntries((Array.isArray(payload?.models) ? payload.models : []).map(modelInfo).filter(Boolean)) }
 
 export default async function ZoPlugin() {
   return {
@@ -244,31 +303,37 @@ export default async function ZoPlugin() {
     auth: {
       provider: PROVIDER,
       icon: "https://zo.computer/favicon.ico",
-      methods: [{ type: "api", label: "Zo API key", placeholder: "zo_sk_…" }],
-      loader: async (getAuth) => ({
-        baseURL: API,
-        fetch: (input, init) => zoFetch(getAuth, input, init),
-      }),
+      methods: [{
+        type: "oauth",
+        label: "Sign in with Zo",
+        async authorize(_inputs, { signal } = {}) {
+          const flow = await startDevice(signal)
+          return {
+            url: flow.url,
+            instructions: `Approve this Zo sign-in and confirm code ${flow.userCode}.`,
+            method: "auto",
+            async callback(_value, options = {}) { return pollDevice(flow, options.signal ?? signal) },
+          }
+        },
+      }],
+      refresh: async (auth, _provider, { signal } = {}) => refresh(auth, signal),
+      loader: async (getAuth) => ({ baseURL: API, fetch: (input, init) => zoFetch(getAuth, input, init) }),
+      usage: async (getAuth, _provider, { signal } = {}) => {
+        try {
+          const auth = await getAuth()
+          const data = await invoke(auth, "zo.billing.get_credit_balance", { workspace_id: auth.workspaceId }, signal)
+          return { plan: data?.plan?.name ?? data?.plan?.tier, windows: [{ name: "Remaining credit", used: data?.credit?.remaining?.amount, resetsAt: data?.period?.end }] }
+        } catch (error) { return { error: error instanceof Error ? error.message : "Zo usage unavailable", windows: [] } }
+      },
     },
     provider: {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
-        if (!auth || auth.type !== "api") return provider.models
-        try { return modelMap(await availableModels(keyOf(auth.key))) || provider.models } catch { return provider.models }
+        if (!auth || auth.type !== "oauth") return provider.models
+        try { return modelMap(await invoke(auth, "zo.model.list", { workspace_id: auth.workspaceId }, undefined, { query: { limit: 200 } })) || provider.models } catch { return provider.models }
       },
     },
   }
 }
 
-export const _internal = {
-  keyOf,
-  modelOf,
-  transcript,
-  inputOf,
-  askBody,
-  parseSseBlock,
-  eventText,
-  eventDone,
-  modelInfo,
-  modelMap,
-}
+export const _internal = { modelOf, contentText, zoMessages, generateInput, modelInfo, modelMap, jwtClaims, expiry }

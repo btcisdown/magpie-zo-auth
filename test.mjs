@@ -1,49 +1,45 @@
 import assert from "node:assert/strict"
 import { _internal } from "./index.mjs"
 
-assert.equal(_internal.keyOf("zo_sk_fixture"), "zo_sk_fixture")
-assert.equal(_internal.keyOf("Bearer zo_sk_fixture"), "zo_sk_fixture")
-for (const value of ["", "api_key", "zo_bad key", "Bearer nope", "zo_sk_\nfixture"]) assert.throws(() => _internal.keyOf(value))
+assert.equal(_internal.modelOf("zo/anthropic/claude-sonnet-5-5"), "anthropic/claude-sonnet-5-5")
+assert.equal(_internal.modelOf("openai/gpt-5.4"), "openai/gpt-5.4")
+for (const value of ["", "bad model", "./bad", "a\\b"]) assert.throws(() => _internal.modelOf(value))
 
-assert.equal(_internal.modelOf("zo/zo:openai/gpt-5.4"), "zo:openai/gpt-5.4")
-assert.equal(_internal.modelOf("zo:anthropic/claude-sonnet"), "zo:anthropic/claude-sonnet")
+assert.equal(_internal.expiry(300) > Date.now(), true)
+const claim = Buffer.from(JSON.stringify({ sub: "usr_1", email: "test@example.com" })).toString("base64url")
+assert.deepEqual(_internal.jwtClaims(`header.${claim}.signature`), { sub: "usr_1", email: "test@example.com" })
 
-const body = _internal.askBody({
-  model: "zo/zo:openai/gpt-5.4",
-  stream: true,
+const plain = _internal.generateInput({
+  model: "zo/anthropic/claude-sonnet-5-5",
   messages: [{ role: "user", content: "ping" }],
-})
-assert.deepEqual(body, {
-  input: "ping",
-  model_name: "zo:openai/gpt-5.4",
-  memory_mode: "off",
-  stream: true,
+}, { workspaceId: "wsp_fixture" })
+assert.deepEqual(plain, {
+  workspace_id: "wsp_fixture",
+  model: "anthropic/claude-sonnet-5-5",
+  prompt: "ping",
 })
 
-const history = _internal.askBody({
-  model: "zo:openai/gpt-5.4",
-  stream: false,
-  tools: [{ type: "function", function: { name: "read" } }],
+const history = _internal.generateInput({
+  model: "zo/openai/gpt-5.4",
   messages: [
     { role: "system", content: "Be concise." },
     { role: "user", content: "hi" },
     { role: "assistant", content: null, tool_calls: [{ id: "call-1", type: "function", function: { name: "read", arguments: "{}" } }] },
     { role: "tool", tool_call_id: "call-1", content: "tool output" },
+    { role: "user", content: "continue" },
   ],
-})
-assert.match(history.input, /Previous tool calls were not executed by Zo/)
-assert.match(history.input, /Previous tool result; Zo cannot execute native tools/)
-assert.equal(history.stream, false)
-
-assert.deepEqual(_internal.parseSseBlock("event: FrontendModelResponse\ndata: {\"content\":\"Hi\"}"), { event: "FrontendModelResponse", data: { content: "Hi" } })
-assert.equal(_internal.eventText({ event: "FrontendModelResponse", data: { content: "Hi" } }), "Hi")
-assert.equal(_internal.eventDone({ event: "End", data: {} }), true)
-assert.equal(_internal.eventDone({ event: "message", data: {} }), false)
+}, { workspaceId: "wsp_fixture" })
+assert.equal(history.instructions, "Be concise.")
+assert.equal(history.messages.at(-1).role, "user")
+assert.match(history.messages[1].content[0].text, /Previous tool calls were not executed by Zo/)
+assert.match(history.messages[2].content[0].text, /Previous tool result; Zo cannot execute native tools/)
 
 const models = _internal.modelMap({ models: [
-  { model_name: "zo:openai/gpt-5.4", label: "GPT 5.4", vendor: "OpenAI", type: "free", context_window: 128000 },
-  { model_name: "zo:anthropic/claude-sonnet", label: "Claude Sonnet", vendor: "Anthropic", type: "subscribers" },
+  { id: "anthropic/claude-sonnet-5-5", display_name: "Claude Sonnet", capabilities: ["text"], context_window_tokens: 200000, max_output_tokens: 64000, reasoning_levels: ["high"], prices: [{ usd: "0" }] },
+  { id: "openai/gpt-5.4", display_name: "GPT 5.4", capabilities: ["text", "structured_output"], context_window_tokens: 128000, max_output_tokens: 32000, reasoning_levels: [], prices: [{ usd: "0.01" }] },
+  { id: "voyage/rerank-3", display_name: "Voyage", capabilities: ["rerank"], context_window_tokens: 32000, prices: [] },
 ] })
-assert.equal(models["zo:openai/gpt-5.4"].name, "GPT 5.4 (Free)")
-assert.equal(models["zo:anthropic/claude-sonnet"].name, "Claude Sonnet (Subscriber)")
-console.log("PASS: Zo Magpie plugin fixtures")
+assert.equal(models["anthropic/claude-sonnet-5-5"].name, "Claude Sonnet (Free)")
+assert.equal(models["openai/gpt-5.4"].name, "GPT 5.4")
+assert.equal(models["voyage/rerank-3"], undefined)
+console.log("PASS: Zo Magpie OAuth plugin fixtures")

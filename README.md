@@ -1,35 +1,38 @@
 # magpie-zo-auth
 
-Magpie/OpenCode provider plugin for Zo Computer's documented API.
+Magpie/OpenCode provider plugin for current Zo Computer / Zo Cloud model access.
 
 ## Install from GitHub
 
 ```powershell
-magpie plugin add github:hwishere/magpie-zo-auth#v0.1.0
+magpie plugin add github:btcisdown/magpie-zo-auth#v0.2.0
 magpie plugin login zo
 ```
 
 ## Sign in
 
-1. Open Zo Computer.
-2. Go to **Settings → Advanced**.
-3. Create an API access token.
-4. Copy the `zo_sk_...` token immediately.
-5. Paste it into Magpie's **Zo API key** prompt.
+This version uses Zo's current OAuth device flow. It does not require a `zo_sk_...` API key from the legacy Settings → Advanced page.
 
-The key is stored in Magpie's plugin auth store. It is never bundled with the plugin, read from browser cookies, or copied from Zo desktop files.
+1. Run `magpie plugin login zo`.
+2. Open the Zo approval page that Magpie launches.
+3. Confirm the displayed device code.
+4. Magpie stores the Zo refresh token locally and refreshes five-minute Zo Cloud access tokens as needed.
+
+The sign-in selects the first workspace returned by Zo. The current workspace ID is kept with the account so model discovery and requests use the same workspace.
 
 ## What it supports
 
-- Dynamic model discovery through `GET https://api.zo.computer/models/available`.
-- Free and subscriber model labels from Zo's catalog.
-- Text requests through `POST https://api.zo.computer/zo/ask`.
-- Zo's documented `FrontendModelResponse` / `End` SSE stream.
+- OAuth 2.1 device authorization with Zo Cloud refreshable credentials.
+- Workspace discovery through `GET /zo-system-api/v1/session`.
+- Model discovery through `zo.model.list`.
+- Text generation through `zo.model.generate_text`.
+- Free-model labels from zero-priced model entries.
+- Credit-balance usage reporting when the account has billing-read permission.
 - OpenAI-compatible chat responses for Magpie and OpenCode.
-- Historical tool-call and tool-result messages flattened into text context. Zo itself remains text-only through this adapter.
-- Explicit failures for image input, unsupported content, invalid keys, and incomplete streams.
+- Historical tool-call and tool-result messages flattened into text context. Zo model calls remain text-only through this adapter.
+- Explicit failures for image input, unsupported content, background runs, invalid workspaces, and incomplete model results.
 
-The adapter sends `memory_mode: "off"` so Zo workspace memory is not silently injected into an OpenCode conversation that already contains its own history.
+Zo's current API uses `https://api.zo.computer/zo-system-api/v1/invoke`; the old `/zo/ask` and `zo_sk_...` API-key flow is retained in older documentation but is not the path this plugin uses.
 
 ## Checks
 
@@ -39,4 +42,4 @@ node test.mjs
 npm pack --dry-run
 ```
 
-Zo API documentation: https://old.zo.computer/guide/api
+Current Zo authentication reference: https://zo.computer/docs/guide/authentication
