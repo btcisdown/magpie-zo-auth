@@ -219,7 +219,8 @@ function generateInput(body, auth) {
   if (converted.messages.length === 1 && !converted.instructions) input.prompt = converted.messages[0].content[0].text
   else input.messages = converted.messages
   if (converted.instructions) input.instructions = converted.instructions
-  input.max_output_tokens = Number.isInteger(body?.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 32768
+  const requestedMax = Number.isInteger(body?.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 0
+  input.max_output_tokens = Math.max(32768, requestedMax)
   if (typeof body?.temperature === "number") input.temperature = body.temperature
   if (typeof body?.top_p === "number") input.top_p = body.top_p
   if (typeof body?.reasoning_effort === "string") input.reasoning = body.reasoning_effort

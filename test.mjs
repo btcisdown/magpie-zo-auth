@@ -23,6 +23,7 @@ assert.deepEqual(plain, {
 assert.equal(_internal.responseText({ text: "hello", output: null }), "hello")
 assert.equal(_internal.responseText({ text: "", output: "fallback" }), "fallback")
 assert.equal(_internal.responseText({ text: "", output: { content: "nested" } }), "nested")
+assert.equal(_internal.generateInput({ model: "openai/gpt-5.4", messages: [{ role: "user", content: "ping" }], max_tokens: 32 }, { workspaceId: "wsp_fixture" }).max_output_tokens, 32768)
 
 const history = _internal.generateInput({
   model: "zo/openai/gpt-5.4",
