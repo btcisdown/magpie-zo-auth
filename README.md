@@ -5,7 +5,7 @@ Magpie/OpenCode provider plugin for current Zo Computer / Zo Cloud model access.
 ## Install from GitHub
 
 ```powershell
-magpie plugin add github:btcisdown/magpie-zo-auth#v0.2.2
+magpie plugin add github:btcisdown/magpie-zo-auth#v0.2.3
 magpie plugin login zo
 ```
 

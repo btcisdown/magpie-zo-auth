@@ -17,7 +17,7 @@ assert.deepEqual(plain, {
   workspace_id: "wsp_fixture",
   model: "anthropic/claude-sonnet-5-5",
   prompt: "ping",
-  max_output_tokens: 4096,
+  max_output_tokens: 32768,
 })
 
 assert.equal(_internal.responseText({ text: "hello", output: null }), "hello")

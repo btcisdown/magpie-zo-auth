@@ -219,7 +219,7 @@ function generateInput(body, auth) {
   if (converted.messages.length === 1 && !converted.instructions) input.prompt = converted.messages[0].content[0].text
   else input.messages = converted.messages
   if (converted.instructions) input.instructions = converted.instructions
-  input.max_output_tokens = Number.isInteger(body?.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 4096
+  input.max_output_tokens = Number.isInteger(body?.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 32768
   if (typeof body?.temperature === "number") input.temperature = body.temperature
   if (typeof body?.top_p === "number") input.top_p = body.top_p
   if (typeof body?.reasoning_effort === "string") input.reasoning = body.reasoning_effort
@@ -268,6 +268,11 @@ function resultShape(result) {
     output_length: typeof output === "string" ? output.length : undefined,
     reasoning_type: typeof result?.reasoning,
     reasoning_length: typeof result?.reasoning === "string" ? result.reasoning.length : undefined,
+    usage: result?.usage && typeof result.usage === "object" ? {
+      input_tokens: result.usage.input_tokens,
+      output_tokens: result.usage.output_tokens,
+      reasoning_tokens: result.usage.reasoning_tokens,
+    } : undefined,
   })
 }
 
