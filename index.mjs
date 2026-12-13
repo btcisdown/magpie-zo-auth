@@ -240,6 +240,24 @@ function mapUsage(usage) {
   return Number.isFinite(total) ? { prompt_tokens: input, completion_tokens: output, total_tokens: total } : undefined
 }
 
+function resultShape(result) {
+  const output = result?.output
+  const textValue = result?.text
+  return JSON.stringify({
+    keys: result && typeof result === "object" ? Object.keys(result).slice(0, 24) : [],
+    status: result?.status,
+    finish_reason: result?.finish_reason,
+    model: typeof result?.model === "string" ? result.model : undefined,
+    text_type: typeof textValue,
+    text_length: typeof textValue === "string" ? textValue.length : undefined,
+    output_type: typeof output,
+    output_keys: output && typeof output === "object" && !Array.isArray(output) ? Object.keys(output).slice(0, 16) : undefined,
+    output_length: typeof output === "string" ? output.length : undefined,
+    reasoning_type: typeof result?.reasoning,
+    reasoning_length: typeof result?.reasoning === "string" ? result.reasoning.length : undefined,
+  })
+}
+
 function jsonError(message, status = 502, headers = {}) {
   return new Response(JSON.stringify({ error: { message } }), { status, headers: { "content-type": "application/json", ...headers } })
 }
@@ -262,7 +280,7 @@ async function zoFetch(getAuth, _input, init) {
   }
   if (result?.status === "accepted") return jsonError("Zo returned a background run; direct chat requires a synchronous model response")
   const answer = typeof result?.text === "string" ? result.text : typeof result?.output === "string" ? result.output : JSON.stringify(result?.output ?? "")
-  if (!answer) return jsonError("Zo returned an empty response")
+  if (!answer) return jsonError(`Zo returned an empty response (${resultShape(result)})`)
   const id = `chatcmpl-${crypto.randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
   const model = String(body.model ?? input.model)

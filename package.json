@@ -1,6 +1,6 @@
 {
   "name": "magpie-zo-auth",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Magpie/OpenCode provider plugin for Zo Computer models",
   "type": "module",
   "main": "./index.mjs",
