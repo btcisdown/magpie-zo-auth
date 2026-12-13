@@ -1,0 +1,19 @@
+{
+  "name": "magpie-zo-auth",
+  "version": "0.1.0",
+  "description": "Magpie/OpenCode provider plugin for Zo Computer models",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "README.md", "test.mjs"],
+  "keywords": ["magpie", "opencode", "opencode-plugin", "provider", "zo-computer", "zo"],
+  "license": "MIT",
+  "magpie": {
+    "name": "Zo Computer",
+    "summary": {
+      "en": "Zo API-key authentication, model discovery, and text routing",
+      "zh": "Zo API 密钥认证、模型发现和文本路由"
+    },
+    "icon": "https://zo.computer/favicon.ico",
+    "maxConcurrency": 1
+  }
+}
