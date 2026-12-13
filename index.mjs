@@ -219,7 +219,7 @@ function generateInput(body, auth) {
   if (converted.messages.length === 1 && !converted.instructions) input.prompt = converted.messages[0].content[0].text
   else input.messages = converted.messages
   if (converted.instructions) input.instructions = converted.instructions
-  if (Number.isInteger(body?.max_tokens) && body.max_tokens > 0) input.max_output_tokens = body.max_tokens
+  input.max_output_tokens = Number.isInteger(body?.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 4096
   if (typeof body?.temperature === "number") input.temperature = body.temperature
   if (typeof body?.top_p === "number") input.top_p = body.top_p
   if (typeof body?.reasoning_effort === "string") input.reasoning = body.reasoning_effort
@@ -238,6 +238,19 @@ function mapUsage(usage) {
   const output = Number(usage.output_tokens)
   const total = input + output
   return Number.isFinite(total) ? { prompt_tokens: input, completion_tokens: output, total_tokens: total } : undefined
+}
+
+function responseText(result) {
+  if (typeof result?.text === "string" && result.text.length > 0) return result.text
+  if (typeof result?.output === "string" && result.output.length > 0) return result.output
+  if (result?.output && typeof result.output === "object") {
+    for (const value of [result.output.text, result.output.content, result.output.result]) {
+      if (typeof value === "string" && value.length > 0) return value
+    }
+    return JSON.stringify(result.output)
+  }
+  if (typeof result?.reasoning === "string" && result.reasoning.length > 0) return result.reasoning
+  return ""
 }
 
 function resultShape(result) {
@@ -279,8 +292,11 @@ async function zoFetch(getAuth, _input, init) {
     return jsonError(error instanceof Error ? error.message : "Zo request failed", error?.status >= 400 ? error.status : 502)
   }
   if (result?.status === "accepted") return jsonError("Zo returned a background run; direct chat requires a synchronous model response")
-  const answer = typeof result?.text === "string" ? result.text : typeof result?.output === "string" ? result.output : JSON.stringify(result?.output ?? "")
-  if (!answer) return jsonError(`Zo returned an empty response (${resultShape(result)})`)
+  const answer = responseText(result)
+  if (!answer) {
+    const reason = result?.finish_reason === "length" ? " before producing text (finish_reason=length)" : ""
+    return jsonError(`Zo returned an empty response${reason} (${resultShape(result)})`)
+  }
   const id = `chatcmpl-${crypto.randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
   const model = String(body.model ?? input.model)
@@ -354,4 +370,4 @@ export default async function ZoPlugin() {
   }
 }
 
-export const _internal = { modelOf, contentText, zoMessages, generateInput, modelInfo, modelMap, jwtClaims, expiry }
+export const _internal = { modelOf, contentText, zoMessages, generateInput, responseText, modelInfo, modelMap, jwtClaims, expiry }
