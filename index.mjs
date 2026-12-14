@@ -295,6 +295,9 @@ async function zoFetch(getAuth, _input, init) {
   let result
   try { result = await invoke(auth, "zo.model.generate_text", input, init?.signal) } catch (error) {
     if (error?.status === 401) return jsonError("Zo rejected the access token", 401, { "x-magpie-sign-in": "expired" })
+    if (error?.status === 409 && /not enough credit|credit|quota_exceeded/i.test(error.message)) {
+      return jsonError(`Zo workspace credit unavailable: ${error.message.replace(/^Zo zo\.model\.generate_text failed:\s*/i, "")}`, 402)
+    }
     return jsonError(error instanceof Error ? error.message : "Zo request failed", error?.status >= 400 ? error.status : 502)
   }
   if (result?.status === "accepted") return jsonError("Zo returned a background run; direct chat requires a synchronous model response")
