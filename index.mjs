@@ -9,7 +9,7 @@ const INVOKE_URL = `${API}/zo-system-api/v1/invoke`
 const RESOURCE = `${API}/zo-system-api`
 const CLIENT_ID = "magpie-zo-auth"
 const NPM = "@ai-sdk/openai-compatible"
-const VERSION = "0.2.0"
+const VERSION = "0.3.0"
 const MAX_BODY = 2 * 1024 * 1024
 const MAX_INPUT = 1_048_576
 
@@ -180,38 +180,226 @@ function modelOf(value) {
 }
 
 function contentText(content) {
+  if (content == null) return ""
   if (typeof content === "string") return content
   if (!Array.isArray(content)) throw new Error("Text message content is required")
   return content.map((part) => {
-    if (part?.type !== "text" || typeof part.text !== "string") throw new Error("Only text content is supported")
-    return part.text
+    if (part?.type === "text" && typeof part.text === "string") return part.text
+    if (part?.type === "image_url" || part?.type === "image" || part?.type === "input_image") throw new Error("Image input is not supported by the Zo adapter")
+    throw new Error("Only text content is supported")
   }).join("\n")
 }
 
-function zoMessages(messages) {
+function toolDefinitions(body) {
+  const tools = []
+  const seen = new Set()
+  const add = (fn) => {
+    if (!fn || typeof fn !== "object") return
+    const name = String(fn.name ?? "").trim()
+    if (!name || name.length > 160 || /\s/.test(name) || seen.has(name)) return
+    let description = typeof fn.description === "string" ? fn.description.slice(0, 8000) : ""
+    let parameters = fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} }
+    try { JSON.stringify(parameters) } catch { parameters = { type: "object", properties: {} } }
+    seen.add(name)
+    tools.push({ name, description, parameters })
+  }
+  if (Array.isArray(body?.tools)) {
+    for (const tool of body.tools) {
+      if (tool?.type === "function" && tool.function) add(tool.function)
+      else if (tool?.name && (tool?.parameters || tool?.description)) add(tool)
+    }
+  }
+  if (Array.isArray(body?.functions)) for (const fn of body.functions) add(fn)
+  return tools
+}
+
+function toolOptions(body) {
+  const tools = toolDefinitions(body)
+  const allowed = new Set(tools.map((tool) => tool.name))
+  let enabled = tools.length > 0 && body?.tool_choice !== "none"
+  let mode = "auto"
+  let forced = null
+  const choice = body?.tool_choice
+  if (enabled && choice === "required") mode = "required"
+  else if (enabled && choice && typeof choice === "object") {
+    const name = String(choice?.function?.name ?? choice?.name ?? "").trim()
+    if (name && allowed.has(name)) { mode = "forced"; forced = name }
+  }
+  return { tools, allowed, enabled, mode, forced }
+}
+
+function toolInstructions(options) {
+  if (!options.enabled) return ""
+  const definitions = options.tools.map((tool) => JSON.stringify({
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  })).join("\n")
+  const requirement = options.mode === "required"
+    ? "You must call at least one tool in this reply."
+    : options.mode === "forced"
+      ? `You must call the tool "${options.forced}" in this reply.`
+      : "Use a tool whenever you need to inspect or change anything on the computer. If no tool is needed, reply normally without <tool_call> tags."
+  return `# Tool calling
+You can call the following local tools on the user's computer. The tools are executed by the client, not by you.
+To call one or more tools, output each call as a JSON object inside a <tool_call>...</tool_call> block, for example:
+<tool_call>{"name":"tool_name","arguments":{"key":"value"}}</tool_call>
+
+Each tool call's "name" must exactly match one of the tool names below, and "arguments" must be a JSON object matching that tool's parameters schema. Do not wrap tool calls in Markdown code fences.
+After a tool call, wait for the client's <tool_response> message with the result, then continue the task.
+Available tools:
+${definitions}
+
+${requirement}`
+}
+
+function renderToolCalls(calls) {
+  return calls.map((call) => {
+    const fn = call?.function ?? call ?? {}
+    let args = fn.arguments ?? fn.parameters ?? {}
+    if (typeof args === "string") {
+      try { args = JSON.parse(args) } catch { args = {} }
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) args = {}
+    return `<tool_call>${JSON.stringify({ name: String(fn.name ?? "").trim(), arguments: args })}</tool_call>`
+  }).join("\n")
+}
+
+function normalizeArguments(value) {
+  let args = value
+  if (typeof args === "string") {
+    const trimmed = args.trim()
+    if (!trimmed) return {}
+    try { args = JSON.parse(trimmed) } catch { return null }
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null
+  return args
+}
+
+function parseToolPayload(raw, options) {
+  let value = String(raw ?? "").trim()
+  if (!value) return []
+  const fenced = value.match(/^```(?:json|jsonc)?\s*([\s\S]*?)\s*```$/i)
+  if (fenced) value = fenced[1].trim()
+  let data
+  try { data = JSON.parse(value) } catch { return [] }
+  const items = Array.isArray(data) ? data : Array.isArray(data?.tool_calls) ? data.tool_calls : [data]
+  const calls = []
+  for (const item of items) {
+    const fn = item?.function && typeof item.function === "object" ? item.function : item
+    const name = String(fn?.name ?? item?.tool_name ?? "").trim()
+    if (!name || name.length > 160 || !options.allowed.has(name)) continue
+    if (options.mode === "forced" && options.forced && name !== options.forced) continue
+    const rawArgs = fn?.arguments ?? item?.arguments ?? item?.input ?? item?.args
+    const args = rawArgs === undefined ? {} : normalizeArguments(rawArgs)
+    if (!args) continue
+    calls.push({ name, arguments: args })
+  }
+  return calls
+}
+
+function splitToolCalls(text, options) {
+  const source = String(text ?? "")
+  if (!options?.enabled) return { content: source, toolCalls: [] }
+  const calls = []
+  const spans = []
+  const tag = /<\|?tool_call\|?>\s*([\s\S]*?)\s*<\|?\/tool_call\|?>/gi
+  let match
+  while ((match = tag.exec(source))) {
+    const parsed = parseToolPayload(match[1], options)
+    if (parsed.length) { calls.push(...parsed); spans.push([match.index, tag.lastIndex]) }
+  }
+  if (!calls.length) {
+    const fence = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi
+    while ((match = fence.exec(source))) {
+      const parsed = parseToolPayload(match[1], options)
+      if (parsed.length) { calls.push(...parsed); spans.push([match.index, fence.lastIndex]) }
+    }
+  }
+  if (!calls.length) {
+    const trimmed = source.trim()
+    if (/^[\[{]/.test(trimmed) || /^```/.test(trimmed)) {
+      const parsed = parseToolPayload(trimmed, options)
+      if (parsed.length) { calls.push(...parsed); spans.push([0, source.length]) }
+    }
+  }
+  if (!calls.length) return { content: source, toolCalls: [] }
+  let content = ""
+  let cursor = 0
+  for (const [start, end] of spans.sort((a, b) => a[0] - b[0])) {
+    if (start < cursor) continue
+    content += source.slice(cursor, start)
+    cursor = end
+  }
+  content = (content + source.slice(cursor)).trim()
+  const toolCalls = calls.map((call) => ({
+    id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
+    type: "function",
+    function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+  }))
+  return { content, toolCalls }
+}
+
+function historyCallNames(messages) {
+  const names = new Map()
+  for (const message of messages) {
+    if (!Array.isArray(message?.tool_calls)) continue
+    for (const call of message.tool_calls) {
+      if (call?.id && call?.function?.name) names.set(String(call.id), String(call.function.name))
+    }
+  }
+  return names
+}
+
+function zoMessages(messages, options = {}) {
   if (!Array.isArray(messages) || messages.length < 1 || messages.length > 256) throw new Error("messages must be a non-empty array")
-  let length = 0
+  const toolProtocol = typeof options?.toolProtocol === "string" ? options.toolProtocol : ""
+  const callNames = historyCallNames(messages)
+  let length = toolProtocol.length
   let instructions = ""
   const result = []
+  let lastWasTool = false
   for (const message of messages) {
     const role = message?.role
-    let value
-    if (message?.tool_calls) value = `[Previous tool calls were not executed by Zo.]\n${JSON.stringify(message.tool_calls)}`
-    else if (role === "tool") value = `[Previous tool result; Zo cannot execute native tools through this adapter.]\n${String(message.content ?? "")}`
-    else value = contentText(message?.content)
+    const raw = contentText(message?.content)
+    let value = raw
+    let mappedRole = role
+    if (role === "developer") mappedRole = "system"
+    if (role === "assistant") {
+      const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : []
+      if (calls.length) {
+        const rendered = renderToolCalls(calls)
+        value = raw ? `${raw}\n${rendered}` : rendered
+      }
+    } else if (role === "tool" || role === "function") {
+      const name = message?.name ?? (message?.tool_call_id ? callNames.get(String(message.tool_call_id)) : undefined)
+      const nameAttr = typeof name === "string" && name ? ` name="${name.slice(0, 160).replace(/"/g, "&quot;")}"` : ""
+      const idAttr = message?.tool_call_id ? ` call_id="${String(message.tool_call_id).slice(0, 160).replace(/"/g, "&quot;")}"` : ""
+      value = `<tool_response${nameAttr}${idAttr}>\n${raw}\n</tool_response>`
+      mappedRole = "user"
+    }
     length += value.length
     if (length > MAX_INPUT) throw new Error("Conversation text exceeds 1 MiB")
-    if (role === "system") instructions = instructions ? `${instructions}\n\n${value}` : value
-    else if (role === "user" || role === "assistant") result.push({ role, content: [{ type: "text", text: value }] })
-    else if (role === "tool") result.push({ role: "assistant", content: [{ type: "text", text: value }] })
-    else throw new Error("Unsupported message role")
+    if (mappedRole === "system") instructions = instructions ? `${instructions}\n\n${value}` : value
+    else if (mappedRole === "user" || mappedRole === "assistant") {
+      const isToolResult = role === "tool" || role === "function"
+      if (isToolResult && lastWasTool && result.length && result[result.length - 1].role === "user") {
+        result[result.length - 1].content[0].text += `\n\n${value}`
+      } else {
+        result.push({ role: mappedRole, content: [{ type: "text", text: value }] })
+      }
+    } else throw new Error("Unsupported message role")
+    lastWasTool = role === "tool" || role === "function"
   }
+  if (toolProtocol) instructions = instructions ? `${instructions}\n\n${toolProtocol}` : toolProtocol
   if (!result.length || result[result.length - 1].role !== "user") throw new Error("Zo requires the conversation to end with a user message")
   return { instructions, messages: result }
 }
 
 function generateInput(body, auth) {
-  const converted = zoMessages(Array.isArray(body?.messages) ? body.messages : [])
+  const toolOpts = toolOptions(body)
+  const toolProtocol = toolInstructions(toolOpts)
+  const converted = zoMessages(Array.isArray(body?.messages) ? body.messages : [], { toolProtocol })
   const input = {
     workspace_id: text(auth.workspaceId, "workspace id", 200),
     model: modelOf(body?.model),
@@ -285,6 +473,28 @@ function chunk(id, created, model, delta, finishReason = null) {
   return `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
 }
 
+function responseForStream(id, created, model, content, toolCalls) {
+  const encoder = new TextEncoder()
+  return new ReadableStream({
+    start(controller) {
+      const write = (value) => controller.enqueue(encoder.encode(value))
+      if (toolCalls.length) {
+        if (content) write(chunk(id, created, model, { role: "assistant", content }))
+        else write(chunk(id, created, model, { role: "assistant" }))
+        toolCalls.forEach((call, index) => {
+          write(chunk(id, created, model, { tool_calls: [{ index, id: call.id, type: "function", function: call.function }] }))
+        })
+        write(chunk(id, created, model, {}, "tool_calls"))
+      } else {
+        write(chunk(id, created, model, { role: "assistant", content }))
+        write(chunk(id, created, model, {}, "stop"))
+      }
+      write("data: [DONE]\n\n")
+      controller.close()
+    },
+  })
+}
+
 async function zoFetch(getAuth, _input, init) {
   const auth = await getAuth()
   if (!auth || auth.type !== "oauth") return jsonError("Zo sign-in required", 401, { "x-magpie-sign-in": "expired" })
@@ -310,12 +520,22 @@ async function zoFetch(getAuth, _input, init) {
   const created = Math.floor(Date.now() / 1000)
   const model = String(body.model ?? input.model)
   const usage = mapUsage(result.usage)
+  let parsed
+  try { parsed = splitToolCalls(answer, toolOptions(body)) } catch { parsed = { content: answer, toolCalls: [] } }
   if (body.stream === false) {
-    const response = { id, object: "chat.completion", created, model, choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }] }
+    const message = { role: "assistant", content: parsed.toolCalls.length ? (parsed.content || null) : answer }
+    if (parsed.toolCalls.length) message.tool_calls = parsed.toolCalls
+    const response = {
+      id,
+      object: "chat.completion",
+      created,
+      model,
+      choices: [{ index: 0, message, finish_reason: parsed.toolCalls.length ? "tool_calls" : "stop" }],
+    }
     if (usage) response.usage = usage
     return new Response(JSON.stringify(response), { status: 200, headers: { "content-type": "application/json" } })
   }
-  const stream = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(chunk(id, created, model, { role: "assistant", content: answer }))); controller.enqueue(new TextEncoder().encode(chunk(id, created, model, {}, "stop"))); controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n")); controller.close() } })
+  const stream = responseForStream(id, created, model, parsed.toolCalls.length ? parsed.content : answer, parsed.toolCalls)
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" } })
 }
 
@@ -330,7 +550,7 @@ function modelInfo(model) {
     name: free ? `${name} (Free)` : name,
     limit: { context: Number.isInteger(context) && context > 0 ? context : 128_000, output: Number.isInteger(output) && output > 0 ? output : 64_000 },
     reasoning: Array.isArray(model.reasoning_levels) && model.reasoning_levels.length > 0,
-    tool_call: false,
+    tool_call: true,
     modalities: { input: ["text"], output: ["text"] },
   }]
 }
@@ -379,4 +599,19 @@ export default async function ZoPlugin() {
   }
 }
 
-export const _internal = { modelOf, contentText, zoMessages, generateInput, responseText, modelInfo, modelMap, jwtClaims, expiry }
+export const _internal = {
+  modelOf,
+  contentText,
+  toolDefinitions,
+  toolOptions,
+  toolInstructions,
+  renderToolCalls,
+  splitToolCalls,
+  zoMessages,
+  generateInput,
+  responseText,
+  modelInfo,
+  modelMap,
+  jwtClaims,
+  expiry,
+}

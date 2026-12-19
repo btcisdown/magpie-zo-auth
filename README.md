@@ -5,7 +5,7 @@ Magpie/OpenCode provider plugin for current Zo Computer / Zo Cloud model access.
 ## Install from GitHub
 
 ```powershell
-magpie plugin add github:btcisdown/magpie-zo-auth#v0.2.5
+magpie plugin add github:btcisdown/magpie-zo-auth#v0.3.0
 magpie plugin login zo
 ```
 
@@ -29,10 +29,15 @@ The sign-in selects the first workspace returned by Zo. The current workspace ID
 - Free-model labels from zero-priced model entries.
 - Credit-balance usage reporting when the account has billing-read permission.
 - OpenAI-compatible chat responses for Magpie and OpenCode.
-- Historical tool-call and tool-result messages flattened into text context. Zo model calls remain text-only through this adapter.
+- Emulated OpenAI tool calling for Zo's text-only `generate_text` action. OpenAI `tools` are rendered into the instructions and assistant `tool_calls` / `tool` results are preserved as tagged history. Tool calls emitted by the model are converted back into OpenAI `tool_calls` (JSON and streaming) so OpenCode/Magpie can execute them locally on the PC.
 - Explicit failures for image input, unsupported content, background runs, invalid workspaces, and incomplete model results.
+- Zo workspace credit exhaustion (HTTP 409) is reported as a terminal 402 `Zo workspace credit unavailable` error.
 
 Zo's current API uses `https://api.zo.computer/zo-system-api/v1/invoke`; the old `/zo/ask` and `zo_sk_...` API-key flow is retained in older documentation but is not the path this plugin uses.
+
+## Tool calling
+
+`zo.model.generate_text` does not accept native tool definitions, so the adapter keeps tool definitions, tool-call history, and tool results as text using `<tool_call>` and `<tool_response>` blocks. The model is instructed to answer tool requests with `<tool_call>{"name":"...","arguments":{...}}</tool_call>`, and the plugin parses those blocks into standard OpenAI `tool_calls`. No local tool is executed by the plugin itself; OpenCode/Magpie executes the returned tool call.
 
 ## Checks
 

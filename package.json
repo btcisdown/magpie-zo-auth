@@ -1,6 +1,6 @@
 {
   "name": "magpie-zo-auth",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Magpie/OpenCode provider plugin for Zo Computer models",
   "type": "module",
   "main": "./index.mjs",
@@ -10,8 +10,8 @@
   "magpie": {
     "name": "Zo Computer",
     "summary": {
-      "en": "Zo OAuth device sign-in, workspace model discovery, and text routing",
-      "zh": "Zo API 密钥认证、模型发现和文本路由"
+      "en": "Zo OAuth device sign-in, workspace model discovery, and tool-enabled text routing",
+      "zh": "Zo OAuth 设备登录、工作区模型发现与工具调用文本路由"
     },
     "icon": "https://zo.computer/favicon.ico",
     "maxConcurrency": 1
