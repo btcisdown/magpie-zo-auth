@@ -565,7 +565,7 @@ export default async function ZoPlugin() {
     },
     auth: {
       provider: PROVIDER,
-      icon: "https://zo.computer/favicon.ico",
+      icon: "https://zo.computer/icon.png",
       methods: [{
         type: "oauth",
         label: "Sign in with Zo",
