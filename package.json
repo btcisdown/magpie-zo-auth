@@ -13,7 +13,7 @@
       "en": "Zo OAuth device sign-in, workspace model discovery, and tool-enabled text routing",
       "zh": "Zo OAuth 设备登录、工作区模型发现与工具调用文本路由"
     },
-    "icon": "https://zo.computer/favicon.ico",
+    "icon": "https://zo.computer/icon.png",
     "maxConcurrency": 1
   }
 }
